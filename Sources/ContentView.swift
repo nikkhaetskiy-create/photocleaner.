@@ -34,8 +34,7 @@ enum Fmt {
 }
 
 struct PreviewItem: Identifiable {
-    let asset: PHAsset
-    var id: String { asset.localIdentifier }
+    let id: String
 }
 
 // MARK: - Работа с фотобиблиотекой
@@ -225,6 +224,30 @@ final class PhotoLibrary: ObservableObject {
         }
     }
 
+    // Позиция в режиме свайпов (своя для каждого фильтра и сортировки)
+
+    private var swipeKey: String { "swipe.\(filter.rawValue).\(sort.rawValue)" }
+
+    /// Индекс, с которого продолжать: сразу после последнего просмотренного файла.
+    func swipeStartIndex() -> Int {
+        let defaults = UserDefaults.standard
+        if let lastID = defaults.string(forKey: swipeKey + ".last"),
+           let i = visible.firstIndex(where: { $0.localIdentifier == lastID }) {
+            return i + 1
+        }
+        return min(defaults.integer(forKey: swipeKey + ".index"), visible.count)
+    }
+
+    func saveSwipe(index: Int) {
+        let defaults = UserDefaults.standard
+        defaults.set(index, forKey: swipeKey + ".index")
+        if index > 0, index - 1 < visible.count {
+            defaults.set(visible[index - 1].localIdentifier, forKey: swipeKey + ".last")
+        } else {
+            defaults.removeObject(forKey: swipeKey + ".last")
+        }
+    }
+
     func info(for asset: PHAsset) -> String {
         var parts: [String] = []
         if let date = asset.creationDate {
@@ -251,7 +274,15 @@ struct ContentView: View {
     @State private var selecting = false
     @State private var preview: PreviewItem?
 
-    private let columns = [GridItem(.adaptive(minimum: 100), spacing: 2)]
+    @AppStorage("gridColumns") private var columnCount = 3
+    @State private var pinchBase: CGFloat = 1
+
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 2), count: columnCount)
+    }
+
+    /// Размер запрашиваемой миниатюры в пикселях — чем крупнее ячейки, тем чётче.
+    private var thumbPixels: CGFloat { max(200, 1200 / CGFloat(columnCount)) }
 
     var body: some View {
         NavigationStack {
@@ -307,20 +338,37 @@ struct ContentView: View {
                     Thumbnail(asset: asset,
                               lib: lib,
                               isMarked: lib.marked.contains(asset.localIdentifier),
-                              size: lib.sizes[asset.localIdentifier])
+                              size: lib.sizes[asset.localIdentifier],
+                              pixels: thumbPixels,
+                              columnCount: columnCount)
                         .onTapGesture {
                             if selecting {
                                 lib.toggle(asset)
                             } else {
-                                preview = PreviewItem(asset: asset)
+                                preview = PreviewItem(id: asset.localIdentifier)
                             }
                         }
                 }
             }
         }
+        // Щипок: развести пальцы — крупнее, свести — мельче (от 1 до 7 в ряду)
+        .simultaneousGesture(
+            MagnifyGesture()
+                .onChanged { value in
+                    let ratio = value.magnification / pinchBase
+                    if ratio > 1.25, columnCount > 1 {
+                        withAnimation(.snappy) { columnCount -= 1 }
+                        pinchBase = value.magnification
+                    } else if ratio < 0.8, columnCount < 7 {
+                        withAnimation(.snappy) { columnCount += 1 }
+                        pinchBase = value.magnification
+                    }
+                }
+                .onEnded { _ in pinchBase = 1 }
+        )
         .safeAreaInset(edge: .top) { header }
         .fullScreenCover(item: $preview) { item in
-            PreviewView(asset: item.asset, lib: lib)
+            PreviewView(startID: item.id, lib: lib)
         }
     }
 
@@ -375,6 +423,8 @@ struct Thumbnail: View {
     let lib: PhotoLibrary
     let isMarked: Bool
     let size: Int64?
+    var pixels: CGFloat = 250
+    var columnCount = 3
     @State private var image: UIImage?
 
     var body: some View {
@@ -401,8 +451,9 @@ struct Thumbnail: View {
                 }
             }
             .contentShape(Rectangle())
-            .task(id: asset.localIdentifier) {
-                image = await lib.image(for: asset, size: CGSize(width: 250, height: 250))
+            .task(id: "\(asset.localIdentifier)|\(Int(pixels))") {
+                let loaded = await lib.image(for: asset, size: CGSize(width: pixels, height: pixels))
+                if !Task.isCancelled { image = loaded }
             }
     }
 
@@ -410,10 +461,12 @@ struct Thumbnail: View {
         HStack(spacing: 3) {
             if asset.mediaType == .video {
                 Image(systemName: "video.fill")
-                Text(Fmt.duration(asset.duration))
+                if columnCount <= 5 {
+                    Text(Fmt.duration(asset.duration))
+                }
             }
             Spacer(minLength: 0)
-            if let size {
+            if let size, columnCount <= 4 {
                 Text(Fmt.bytes(size))
             }
         }
@@ -434,6 +487,7 @@ struct Thumbnail: View {
 
 struct DeleteBar: View {
     @ObservedObject var lib: PhotoLibrary
+    var onWillDelete: (() -> Void)? = nil
     var onDeleted: (() -> Void)? = nil
 
     var body: some View {
@@ -447,6 +501,7 @@ struct DeleteBar: View {
                 .buttonStyle(.bordered)
 
                 Button(role: .destructive) {
+                    onWillDelete?()
                     Task {
                         if await lib.deleteMarked() { onDeleted?() }
                     }
@@ -472,9 +527,11 @@ struct MediaView: View {
     let lib: PhotoLibrary
     var controls = true     // true — плеер с кнопками, false — автоповтор без кнопок
     var muted = false
+    var active = true       // видео играет только у активного файла
 
     @State private var image: UIImage?
     @State private var player: AVPlayer?
+    @State private var loadedID: String?
 
     var body: some View {
         ZStack {
@@ -493,16 +550,28 @@ struct MediaView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: asset.localIdentifier) {
-            player?.pause()
-            player = nil
-            image = nil
+        .task(id: "\(asset.localIdentifier)|\(active)") {
+            let id = asset.localIdentifier
+            if loadedID != id {
+                player?.pause()
+                player = nil
+                image = nil
+                loadedID = id
+            }
 
-            let loaded = await lib.image(for: asset, size: CGSize(width: 1600, height: 1600))
-            if Task.isCancelled { return }
-            image = loaded
+            if image == nil {
+                let loaded = await lib.image(for: asset, size: CGSize(width: 1600, height: 1600))
+                if Task.isCancelled { return }
+                image = loaded
+            }
 
-            if asset.mediaType == .video, let item = await lib.playerItem(for: asset) {
+            guard asset.mediaType == .video else { return }
+            guard active else {
+                player?.pause()
+                player = nil
+                return
+            }
+            if player == nil, let item = await lib.playerItem(for: asset) {
                 if Task.isCancelled { return }
                 let newPlayer = AVPlayer(playerItem: item)
                 newPlayer.isMuted = muted
@@ -545,19 +614,33 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 }
 
-// MARK: - Предпросмотр
+// MARK: - Предпросмотр: листание вверх-вниз
 
 struct PreviewView: View {
-    let asset: PHAsset
     @ObservedObject var lib: PhotoLibrary
     @Environment(\.dismiss) private var dismiss
 
+    private let startID: String
+    @State private var currentID: String?
+
+    init(startID: String, lib: PhotoLibrary) {
+        self.startID = startID
+        _lib = ObservedObject(wrappedValue: lib)
+        _currentID = State(initialValue: startID)
+    }
+
+    private var currentIndex: Int? {
+        guard let currentID else { return nil }
+        return lib.visible.firstIndex { $0.localIdentifier == currentID }
+    }
+
     var body: some View {
-        let id = asset.localIdentifier
-        let isMarked = lib.marked.contains(id)
+        let index = currentIndex
+        let current = index.map { lib.visible[$0] }
+        let isMarked = current.map { lib.marked.contains($0.localIdentifier) } ?? false
 
         VStack(spacing: 12) {
-            HStack {
+            HStack(alignment: .top) {
                 Button {
                     dismiss()
                 } label: {
@@ -565,19 +648,43 @@ struct PreviewView: View {
                         .font(.title3.bold())
                 }
                 Spacer()
-                Text(lib.info(for: asset))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                if let current, let index {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("\(index + 1) / \(lib.visible.count)")
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
+                        Text(lib.info(for: current))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
             }
             .padding(.horizontal)
 
-            MediaView(asset: asset, lib: lib, controls: true)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(lib.visible, id: \.localIdentifier) { asset in
+                            MediaView(asset: asset,
+                                      lib: lib,
+                                      controls: true,
+                                      active: asset.localIdentifier == currentID)
+                                .containerRelativeFrame([.horizontal, .vertical])
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $currentID)
+                .scrollIndicators(.hidden)
+                .onAppear { proxy.scrollTo(startID, anchor: .top) }
+            }
 
             HStack(spacing: 12) {
                 Button {
-                    lib.toggle(asset)
+                    if let current { lib.toggle(current) }
                 } label: {
                     Label(isMarked ? "Снять отметку" : "Отметить",
                           systemImage: isMarked ? "checkmark.circle.fill" : "circle")
@@ -586,9 +693,7 @@ struct PreviewView: View {
                 .buttonStyle(.bordered)
 
                 Button(role: .destructive) {
-                    Task {
-                        if await lib.delete(ids: [id]) { dismiss() }
-                    }
+                    deleteCurrent()
                 } label: {
                     Label("Удалить", systemImage: "trash")
                         .frame(maxWidth: .infinity)
@@ -598,8 +703,26 @@ struct PreviewView: View {
             }
             .controlSize(.large)
             .padding(.horizontal)
+            .disabled(current == nil)
         }
         .padding(.vertical)
+    }
+
+    private func deleteCurrent() {
+        guard let i = currentIndex else { return }
+        let items = lib.visible
+        let id = items[i].localIdentifier
+        // После удаления показываем следующий файл (или предыдущий, если это был последний)
+        let nextID: String? = i + 1 < items.count ? items[i + 1].localIdentifier
+                            : (i > 0 ? items[i - 1].localIdentifier : nil)
+        Task {
+            guard await lib.delete(ids: [id]) else { return }
+            if let nextID {
+                currentID = nextID
+            } else {
+                dismiss()
+            }
+        }
     }
 }
 
@@ -609,9 +732,15 @@ struct SwipeView: View {
     @ObservedObject var lib: PhotoLibrary
     @Environment(\.dismiss) private var dismiss
 
-    @State private var index = 0
+    @State private var index: Int
     @State private var offset: CGFloat = 0
     @State private var muted = true
+    @State private var keptBefore = 0
+
+    init(lib: PhotoLibrary) {
+        _lib = ObservedObject(wrappedValue: lib)
+        _index = State(initialValue: lib.swipeStartIndex())   // продолжаем с того же места
+    }
 
     private var items: [PHAsset] { lib.visible }
     private var current: PHAsset? { index < items.count ? items[index] : nil }
@@ -675,12 +804,26 @@ struct SwipeView: View {
                     .foregroundStyle(.green)
                 Text("Всё просмотрено")
                     .font(.headline)
+                Button("Начать сначала") {
+                    index = 0
+                    lib.saveSwipe(index: 0)
+                }
+                .buttonStyle(.bordered)
+                .disabled(items.isEmpty)
                 Spacer()
             }
 
-            DeleteBar(lib: lib) {
-                index = 0   // после удаления начинаем заново с оставшимися файлами
-            }
+            DeleteBar(lib: lib,
+                      onWillDelete: {
+                          // Сколько уже просмотренных файлов останется после удаления
+                          keptBefore = items.prefix(index)
+                              .filter { !lib.marked.contains($0.localIdentifier) }
+                              .count
+                      },
+                      onDeleted: {
+                          index = keptBefore
+                          lib.saveSwipe(index: index)
+                      })
         }
         .padding(.vertical)
     }
@@ -723,6 +866,7 @@ struct SwipeView: View {
         }
         offset = 0
         index += 1
+        lib.saveSwipe(index: index)
     }
 
     private func undo() {
@@ -730,5 +874,6 @@ struct SwipeView: View {
         index -= 1
         lib.marked.remove(items[index].localIdentifier)
         offset = 0
+        lib.saveSwipe(index: index)
     }
 }
